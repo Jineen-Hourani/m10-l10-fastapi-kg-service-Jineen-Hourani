@@ -31,10 +31,18 @@ def assemble_prompt(question: str, chunks: list[dict]) -> Tuple[str, dict[int, d
 
     Returns (prompt_str, {citation_index: chunk_dict}).
     """
-    # TODO: walk the chunks list, build numbered source lines, and call
+    # walk the chunks list, build numbered source lines, and call
     #       PROMPT_TEMPLATE.format(...). Return the prompt string and the
     #       index→chunk mapping. Index starts at 1, not 0.
-    raise NotImplementedError
+    source_lines = []
+    numbered = {}
+    for idx, chunk in enumerate(chunks, start=1):
+        source_lines.append(f"[{idx}] {chunk.get('text', '')}")
+        numbered[idx] = chunk
+        
+    sources_str = "\n".join(source_lines)
+    prompt_str = PROMPT_TEMPLATE.format(sources=sources_str, question=question)
+    return prompt_str, numbered
 
 
 def extract_citations(answer: str, numbered: dict[int, dict]) -> list[dict]:
@@ -44,10 +52,25 @@ def extract_citations(answer: str, numbered: dict[int, dict]) -> list[dict]:
     indices that are present in `numbered` are returned; duplicates are
     de-duplicated.
     """
-    # TODO: iterate CITATION_PATTERN.finditer(answer), look up each index
+    #  iterate CITATION_PATTERN.finditer(answer), look up each index
     #       in `numbered`, and emit one {"chunk_id", "score"} dict per
     #       unique index that maps to a real retrieved chunk.
-    raise NotImplementedError
+    found_indices = CITATION_PATTERN.findall(answer)
+    citations = []
+    seen = set()
+    
+    for index_str in found_indices:
+        idx = int(index_str)
+        if idx in numbered and idx not in seen:
+            seen.add(idx)
+            chunk = numbered[idx]
+
+            score = chunk.get("_additional", {}).get("distance", 0.0) if isinstance(chunk.get("_additional"), dict) else chunk.get("score", 1.0)
+            citations.append({
+                "chunk_id": int(chunk.get("chunk_id", 0)),
+                "score": float(score)
+            })
+    return citations
 
 
 def compose_rag(question: str, embedder, weaviate_client, generator, k: int = 4) -> dict:
@@ -74,4 +97,41 @@ def compose_rag(question: str, embedder, weaviate_client, generator, k: int = 4)
     # 6. If no citations resolved → return the sentinel-shaped dict.
     # 7. confidence = mean(citation scores), clipped to [0, 1].
     # 8. Return {"answer": raw, "citations": citations, "confidence": confidence}.
-    raise NotImplementedError
+    query_vector = embedder.encode(question).tolist()
+    
+    try:
+      
+        res = (
+            weaviate_client.query.get("Chunk", ["chunk_id", "text"])
+            .with_near_vector({"vector": query_vector})
+            .with_limit(k)
+            .with_additional(["distance"])
+            .do()
+        )
+        retrieved = res.get("data", {}).get("Get", {}).get("Chunk", [])
+    except Exception:
+        retrieved = []
+
+    
+    if not retrieved:
+        return {"answer": SENTINEL, "citations": [], "confidence": 0.0}
+
+    
+    prompt, numbered = assemble_prompt(question, retrieved)
+
+  
+    raw_answer = generator(prompt, do_sample=False, max_new_tokens=256)
+
+    
+    citations = extract_citations(raw_answer, numbered)
+
+    
+    if not citations or SENTINEL in raw_answer:
+        return {"answer": SENTINEL, "citations": [], "confidence": 0.0}
+
+  
+    scores = [c["score"] for c in citations]
+    confidence = sum(scores) / len(scores) if scores else 0.0
+    confidence = max(0.0, min(1.0, confidence))
+
+    return {"answer": raw_answer, "citations": citations, "confidence": confidence}
